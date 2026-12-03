@@ -1,0 +1,3 @@
+[submodule "vendor/jarvis"]
+	path = vendor/jarvis
+	url = https://github.com/ankitjha67/JARVIS.git
