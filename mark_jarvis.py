@@ -17,15 +17,14 @@ def main():
     if not (UPSTREAM / "src" / "jarvis" / "gateway.py").is_file():
         raise SystemExit("Initialize the backend: git submodule update --init --recursive")
     sys.path.insert(0, str(UPSTREAM / "src"))
-    from ui import MarkUI
     from jarvis.gateway import Hub
     from jarvis import secrets as credentials
     from jarvis.config import DEFAULT_SETTINGS
     from copy import deepcopy
 
-    ui = MarkUI()
+    from mark_ui_bridge import MigratedUI
+    ui = MigratedUI()
     stopped = threading.Event()
-    ready = threading.Event()
 
     class MarkHub(Hub):
         def __init__(self):
@@ -49,6 +48,8 @@ def main():
                 state = message.get("state")
                 ui.set_state("THINKING" if state in ("thinking", "acting", "awaiting_approval") else
                              "MUTED" if ui.muted else "LISTENING")
+                if state == "idle":
+                    ui.set_llm_provider("sleep")
             elif kind == "assistant.start":
                 self.parts = []
                 ui.set_llm_provider(message.get("provider", "unknown"))
@@ -61,7 +62,7 @@ def main():
                     ui.write_log("MARK: " + text)
             elif kind == "voice.session" and message.get("state") == "final":
                 text = str(message.get("text", "")).strip()
-                if text and not ui.muted:
+                if text and not ui.muted and not self.orchestrator.busy:
                     ui.write_log("You: " + text)
                     await self.orchestrator.submit(text)
                 else:
@@ -75,9 +76,12 @@ def main():
             elif kind == "error":
                 ui.write_log("SYS: " + str(message.get("message", "Backend error")))
             elif kind == "tool.start":
-                ui.write_log("SYS: Running " + str(message.get("tool", "")))
+                self.task_ids[message.get("call_id")] = ui.task_start(str(message.get("tool", "")))
             elif kind == "tool.end":
-                ui.write_log("SYS: Tool result: " + str(message.get("status", "")))
+                status = str(message.get("status", ""))
+                tid = self.task_ids.pop(message.get("call_id"), None)
+                if tid is not None:
+                    ui.task_end(tid, status + (": " + str(message["error"]) if message.get("error") else ""))
 
     def worker():
         async def serve():
@@ -96,9 +100,20 @@ def main():
                         hub.store.replace_setting(key, value)
                 for provider in ("groq", "gemini", "openrouter", "openai", "anthropic", "nvidia"):
                     key = os.environ.get(provider.upper() + "_API_KEY")
+                    if not key and not credentials.get_key(provider) and provider in ("groq", "gemini"):
+                        from core.secrets import get_secret
+                        key = get_secret(provider)
                     if key:
                         credentials.set_key(provider, key)
                 await hub.start()
+                from jarvis.tools.registry import REGISTRY
+                ui.plugin_manager = type("RegistryView", (), {"describe": lambda self: "\\n".join(sorted(REGISTRY))})()
+                ui.set_state_info(tools_total=len(REGISTRY), plugins_ok="—", session="connected")
+                ui.set_gemini_live_state("READY")
+                ui.on_new_conversation = lambda: hub.call_soon(hub.orchestrator.new_conversation)
+                ui.on_provider_refresh = lambda: hub.call_soon(hub.refresh_providers)
+                for item in await hub.orchestrator.history_payload():
+                    ui.write_log(("You: " if item["role"] == "user" else "MARK: ") + item["text"])
                 def submit(text):
                     async def run():
                         if hub.orchestrator.busy:
@@ -109,7 +124,6 @@ def main():
                     hub.call_soon(run)
                 ui.on_text_command = submit
                 ui.on_interrupt = lambda: hub.call_soon(hub.orchestrator.cancel)
-                ready.set()
                 ui.write_log("SYS: JARVIS backend connected to MARK UI.")
                 ui.set_state("LISTENING")
                 previous_mute = None
